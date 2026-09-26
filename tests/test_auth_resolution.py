@@ -50,8 +50,14 @@ def test_homebase_is_a_supported_openai_compat_provider():
     assert provider_default_base_url("homebase") == "http://ghost128s-macbook-pro:9081/v1"
 
 
+def test_mlx_moe_is_a_supported_openai_compat_provider():
+    assert "mlx-moe" in supported_openai_compat_providers()
+    assert provider_default_base_url("mlx-moe") == "http://127.0.0.1:11350/v1"
+
+
 def test_provider_display_names_distinguish_homebase_from_litert():
     assert provider_display_name("homebase") == "Home Base"
     assert provider_display_name("litert") == "LiteRT"
+    assert provider_display_name("mlx-moe") == "MLX MoE"
     assert provider_display_name("grok") == "Grok"
     assert provider_display_name("openai-codex") == "Codex"

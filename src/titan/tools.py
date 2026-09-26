@@ -26,12 +26,124 @@ CODING_HOT_TOOLS: tuple[str, ...] = (
 class ToolRegistry:
     def __init__(self):
         self._tools: dict[str, Callable[[dict], str]] = {}
-        self.cwd: Path = Path.cwd()
+        self.cwd: Path = Path.cwd().resolve()
         self._definitions_cache: dict[tuple[str, ...], list[dict]] = {}
+
+    def set_cwd(self, path: str | Path) -> Path:
+        target = Path(path).expanduser()
+        if not target.is_absolute():
+            target = self.cwd / target
+        target = target.resolve()
+        if not target.exists() or not target.is_dir():
+            raise RuntimeError(f"not a directory: {target}")
+        self.cwd = target
+        os.chdir(target)
+        return target
 
     def register(self, name: str, fn: Callable[[dict], str]) -> None:
         self._tools[name] = fn
         self._definitions_cache.clear()
+
+    # Human-readable descriptions for every registered tool.
+    # These are sent to the LLM as part of the tool schema so it knows
+    # when and how to use each tool.  Descriptions must be meaningful
+    # sentences, never just the tool name.
+    TOOL_DESCRIPTIONS: dict[str, str] = {
+        "read_file": (
+            "Read the contents of a text file and return it.  Supports "
+            "reading a range of lines via ``offset`` (1-indexed start) and "
+            "``limit`` (max lines).  Use for inspecting code, configs, docs, "
+            "or any text-based file.  Binary / image files are detected and "
+            "reported as image-file descriptors so the caller can attach them "
+            "to vision models."
+        ),
+        "write_file": (
+            "Create or overwrite a file with the provided content.  Parent "
+            "directories are created automatically.  Use when you need to "
+            "create a new file, rewrite an existing one, or save generated "
+            "content (code, config, documentation, etc.)."
+        ),
+        "shell": (
+            "Execute a shell command and return stdout / stderr / exit code. "
+            "DANGEROUS COMMANDS ARE BLOCKED: ``rm -rf /``, ``mkfs.*``, fork "
+            "bombs, and ``dd if=/dev/zero`` are denied.  Do not attempt to "
+            "bypass these restrictions.  Use for running tests, building, "
+            "inspecting system state, or any command-line task."
+        ),
+        "cd": (
+            "Change Titan's current working directory to the specified path. "
+            "Use when navigating between project directories.  The path must "
+            "exist and be a directory.  Returns the new working directory."
+        ),
+        "todo_get": (
+            "List all tasks from the workspace todo list (stored in "
+            "'.titan/todo.json').  Returns pending, in-progress, completed, "
+            "and cancelled items.  Use to see what work remains."
+        ),
+        "todo_set": (
+            "Save (overwrite) the entire todo list.  Pass a list of todo "
+            "items, each with an ``id``, ``content``, and ``status`` "
+            "('pending' | 'in_progress' | 'completed' | 'cancelled').  "
+            "Items without an id or content are silently skipped.  Use to "
+            "create, update, or clear task lists."
+        ),
+        "memory_get": (
+            "Search durable memory notes stored in '.titan/memory.json'.  "
+            "Optionally filter by a keyword substring.  Returns matching "
+            "entries.  Use to retrieve preferences, lessons learned, or "
+            "contextual notes saved across sessions."
+        ),
+        "memory_add": (
+            "Save a durable memory note.  Entries are kept in '.titan/"
+            "memory.json' and bounded to the last 200 entries.  Use to "
+            "persist preferences, decisions, or lessons that should survive "
+            "session compaction."
+        ),
+        "memory_remove": (
+            "Remove memory entries whose text contains a given substring "
+            "(case-insensitive).  Returns how many entries were removed and "
+            "how many remain.  Use to clean up outdated or incorrect notes."
+        ),
+        "session_recent": (
+            "List the most recent session traces (last 5 by default).  Each "
+            "entry shows the trace ID, timestamp, and a preview of the first "
+            "user message.  Use to find a past session for replay or "
+            "reference."
+        ),
+        "session_search": (
+            "Search all session traces by a case-insensitive keyword query.  "
+            "Returns matches ranked by relevance score (higher means more "
+            "matches) and recency, with a preview of each trace's first "
+            "user message.  Use to find past conversations containing "
+            "specific topics."
+        ),
+        "web_search": (
+            "Perform a web search via DuckDuckGo and return the top results "
+            "(title and URL).  Returns up to 5 results by default.  Use for "
+            "quick internet lookups when browsing is not available."
+        ),
+        "browser_navigate": (
+            "Navigate to an HTTP/HTTPS URL and return the page title, HTTP "
+            "status code, and a 400-character content preview.  Useful for "
+            "fetching documentation pages, checking website status, or "
+            "extracting basic page metadata.  Note: does not render JavaScript."
+        ),
+        "delegate_task": (
+            "Spawn a background subprocess that executes a goal.  Optionally "
+            "provide a shell ``command`` to run; otherwise the subprocess "
+            "prints a summary of the delegated goal.  Returns the delegate "
+            "ID, status, exit code, and first 2000 characters of stdout/"
+            "stderr.  Use for long-running background work that should not "
+            "block the current session."
+        ),
+        "cronjob": (
+            "Manage scheduled / recurring tasks (create, list, pause, "
+            "resume, remove, run).  Stores job definitions in '.titan/"
+            "cronjobs.json'.  Use to set up periodic tasks like backups, "
+            "health checks, or monitoring.  Minimum action is required; "
+            "all other actions need a ``job_id``."
+        ),
+    }
 
     def definitions(self, names: Iterable[str] | None = None) -> list[dict]:
         specs = {
@@ -176,7 +288,7 @@ class ToolRegistry:
                 "type": "function",
                 "function": {
                     "name": k,
-                    "description": k,
+                    "description": self.TOOL_DESCRIPTIONS.get(k, k),
                     "parameters": specs.get(k, {"type": "object", "properties": {}}),
                 },
             })
@@ -286,8 +398,11 @@ def make_shell_tool(reg: ToolRegistry):
                     target = (reg.cwd / target).resolve()
             if not target.exists() or not target.is_dir():
                 return json.dumps({"exit_code": 1, "cwd": str(reg.cwd), "stdout": "", "stderr": f"not a directory: {target}"})
-            reg.cwd = target.resolve()
-            return json.dumps({"exit_code": 0, "cwd": str(reg.cwd), "stdout": str(reg.cwd), "stderr": ""})
+            try:
+                changed = reg.set_cwd(target)
+            except Exception as exc:
+                return json.dumps({"exit_code": 1, "cwd": str(reg.cwd), "stdout": "", "stderr": str(exc)})
+            return json.dumps({"exit_code": 0, "cwd": str(changed), "stdout": str(changed), "stderr": ""})
 
         p = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=timeout, cwd=str(reg.cwd))
         data = {"exit_code": p.returncode, "cwd": str(reg.cwd), "stdout": p.stdout.strip(), "stderr": p.stderr.strip()}
@@ -298,14 +413,8 @@ def make_shell_tool(reg: ToolRegistry):
 
 def make_cd_tool(reg: ToolRegistry):
     def _cd(args: dict) -> str:
-        path = args["path"]
-        target = Path(path).expanduser()
-        if not target.is_absolute():
-            target = (reg.cwd / target).resolve()
-        if not target.exists() or not target.is_dir():
-            raise RuntimeError(f"not a directory: {target}")
-        reg.cwd = target.resolve()
-        return f"cwd changed to {reg.cwd}"
+        changed = reg.set_cwd(args["path"])
+        return f"cwd changed to {changed}"
 
     return _cd
 

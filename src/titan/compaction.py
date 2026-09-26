@@ -100,6 +100,7 @@ CONTEXT_WINDOWS = {
     ("openai-codex", "gpt-6-astra"): 1_050_000,
     ("astra", "gpt-6-astra"): 1_050_000,
     ("litert", "gemma4-12b"): 128_000,
+    ("mlx-moe", "Qwen3.6-35B-A3B-MLX-Serve-4bit"): 250_000,
 }
 
 

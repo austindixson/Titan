@@ -4,10 +4,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .compaction import CompactionController, context_window_for, rebuild_llm_context
 from .config import HarnessConfig
 from .leftover import CONTINUE_LOOP, INTERNAL_NOTE_PREFIX, leftover_block_note
 from .permissions import PermissionError, PermissionPolicy
-from .provider import Provider, ProviderError, is_local_inference_base, retry_call
+from .provider import Provider, ProviderError, is_context_overflow, is_local_inference_base, retry_call
 from .session import SessionStore
 from .tools import CODING_HOT_TOOLS, ToolRegistry
 from .types import Message, Role, RunOutcome, RunStopContract, RunStopReason, ToolCall, ToolResult
@@ -52,6 +53,28 @@ def _diagnostic_text(reason: RunStopReason, notes: str) -> str:
     return base
 
 
+def _recovery_suggestions(reason: RunStopReason) -> str:
+    """Return actionable recovery suggestions for common error states."""
+    suggestions: list[str] = []
+
+    if reason in (RunStopReason.ErrorNonRetryable, RunStopReason.ErrorRetryExhausted):
+        suggestions.append("Try: /compact to reduce context, or /config set provider another-provider")
+    if reason == RunStopReason.BudgetIterations:
+        suggestions.append("Try: /compact to free tokens, or increase max_iterations in config")
+    if reason == RunStopReason.BudgetWallClock:
+        suggestions.append("Try: /compact to free tokens, or increase max_wall_clock_ms in config")
+    if reason == RunStopReason.BudgetToolsTotal:
+        suggestions.append("Try: /compact to reduce context, or increase max_tool_calls_total")
+    if reason == RunStopReason.BudgetToolsIteration:
+        suggestions.append("Try: /compact, or break the task into smaller prompts")
+    if reason == RunStopReason.ErrorRecoveryExhausted:
+        suggestions.append("Try: /compact, or rephrase your prompt more specifically")
+
+    if suggestions:
+        return "\nRecovery suggestions:\n" + "\n".join(f"- {s}" for s in suggestions)
+    return ""
+
+
 def _recovery_message(user_input: str, iterations: int, tool_calls_total: int) -> str:
     return (
         f"Original task: {user_input}\n"
@@ -75,7 +98,7 @@ def _stop_outcome(
     usage: dict[str, int] | None = None,
 ) -> RunOutcome:
     return RunOutcome(
-        text=_non_empty_text(text, reason, notes),
+        text=_non_empty_text(text, reason, notes) + _recovery_suggestions(reason),
         stop=RunStopContract(reason, iterations, tool_calls_total, elapsed_ms, notes),
         usage=usage or {},
     )
@@ -263,6 +286,13 @@ def _loop_call_provider(
         resp = retry_call(lambda: _invoke_provider(loop, history, tool_defs, emit), loop.config.retry)
         return resp, None
     except ProviderError as exc:
+        if is_context_overflow(exc) and loop._emergency_compact(history, emit):
+            try:
+                tool_defs = _tool_defs_for_history(loop.tools.definitions(loop._tool_schema_names()), history, emit)
+                resp = retry_call(lambda: _invoke_provider(loop, history, tool_defs, emit), loop.config.retry)
+                return resp, None
+            except ProviderError as retry_exc:
+                exc = retry_exc
         reason = RunStopReason.ErrorRetryExhausted if exc.retryable else RunStopReason.ErrorNonRetryable
         emit("provider_error", error=str(exc), retryable=exc.retryable)
         outcome = _loop_finalize(
@@ -340,7 +370,24 @@ def _reject_tool_batch_over_iteration_cap(
 def _execute_authorized_tool(loop: "AgentLoop", tool_call) -> ToolResult:
     try:
         loop.policy.authorize(tool_call.name)
-        return loop.tools.execute(tool_call.id, tool_call.name, tool_call.arguments)
+        # Check interrupt flag before executing tool to allow faster response
+        if loop.interrupt_flag:
+            return ToolResult(
+                call_id=tool_call.id,
+                tool_name=tool_call.name,
+                content="Tool execution stopped by user request.",
+                is_error=True,
+            )
+        result = loop.tools.execute(tool_call.id, tool_call.name, tool_call.arguments)
+        # Check interrupt flag after tool execution completes
+        if loop.interrupt_flag:
+            return ToolResult(
+                call_id=tool_call.id,
+                tool_name=tool_call.name,
+                content="Tool execution stopped by user request.",
+                is_error=True,
+            )
+        return result
     except PermissionError as exc:
         return ToolResult(call_id=tool_call.id, tool_name=tool_call.name, content=str(exc), is_error=True)
 
@@ -414,6 +461,30 @@ def _loop_run_tool_calls(
                 notes="tool calls total exceeded",
             )
         result = _execute_authorized_tool(loop, tool_call)
+        # Check interrupt flag after each tool execution
+        if loop.interrupt_flag:
+            # Clear the flag so it doesn't affect future runs
+            loop.interrupt_flag = False
+            # Emit this tool's result, then finalize with Interrupted
+            _append_tool_result(loop, history, result)
+            emit(
+                "tool_result",
+                id=result.call_id,
+                name=result.tool_name,
+                is_error=result.is_error,
+                content=result.content,
+                tool_calls_total=counters.tool_calls_total,
+                tool_calls_this_turn=counters.tool_calls_this_turn,
+            )
+            executed.append((tool_call, result))
+            return _loop_finalize(
+                emit,
+                counters,
+                text="",
+                reason=RunStopReason.Interrupted,
+                elapsed_ms=elapsed_ms,
+                notes="user requested stop",
+            )
         _append_tool_result(loop, history, result)
         emit(
             "tool_result",
@@ -496,6 +567,8 @@ def _loop_begin_iteration(
     elapsed_ms: int,
 ) -> RunOutcome | None:
     if loop.interrupt_flag:
+        # Clear the interrupt flag so it doesn't affect future runs
+        loop.interrupt_flag = False
         return _loop_finalize(
             emit,
             counters,
@@ -526,6 +599,7 @@ def _loop_begin_iteration(
             notes="max iterations",
         )
     _maybe_request_reserved_finalization(loop, history, emit, counters)
+    loop._maybe_compact(history, emit)
     return None
 
 
@@ -552,9 +626,54 @@ class AgentLoop:
         self.policy = PermissionPolicy(config.permission_mode)
         self.session = session
         self.interrupt_flag = False
+        window = context_window_for(config.provider, config.model)
+        self.compaction = (
+            CompactionController(provider, session, config.compaction, config.model, window)
+            if session is not None
+            else None
+        )
 
     def request_interrupt(self) -> None:
         self.interrupt_flag = True
+
+    def _system_message(self, history: list[Message]) -> Message:
+        for message in history:
+            if message.role == Role.SYSTEM:
+                return message
+        return Message(role=Role.SYSTEM, content="You are Titan.")
+
+    def _apply_compacted_history(self, history: list[Message]) -> None:
+        if self.session is None:
+            return
+        history[:] = rebuild_llm_context(self._system_message(history), self.session.load_entries())
+
+    def _maybe_compact(self, history: list[Message], emit: Callable[..., None], *, force: bool = False) -> None:
+        if self.compaction is None:
+            return
+        try:
+            result = self.compaction.maybe_compact(history, reason="auto", force=force)
+        except Exception as exc:
+            emit(
+                "compaction_failed",
+                error=str(exc),
+                model=self.config.model,
+                window=self.compaction.window,
+                context_tokens=0,
+            )
+            return
+        if result:
+            emit("compaction", **result)
+            self._apply_compacted_history(history)
+
+    def _emergency_compact(self, history: list[Message], emit: Callable[..., None]) -> bool:
+        if self.compaction is None:
+            return False
+        dropped = self.compaction.emergency_drop(history)
+        if not dropped:
+            return False
+        emit("compaction", **dropped)
+        self._apply_compacted_history(history)
+        return True
 
     def _tool_schema_names(self) -> tuple[str, ...] | None:
         provider = str(self.config.provider or "").strip().lower()

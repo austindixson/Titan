@@ -77,7 +77,11 @@ class SessionStore:
         self.checkpoints_path = self.path.with_name("checkpoints.jsonl")
 
     def append(self, msg: Message) -> None:
+        if not msg.id:
+            msg.id = new_entry_id()
         row = {
+            "type": "message",
+            "id": msg.id,
             "ts": int(time.time() * 1000),
             "trace_id": self.trace_id,
             "role": msg.role.value,
@@ -85,6 +89,8 @@ class SessionStore:
             "tool_call_id": msg.tool_call_id,
             "tool_name": msg.tool_name,
             "is_error": msg.is_error,
+            "input_tokens": msg.input_tokens,
+            "output_tokens": msg.output_tokens,
         }
         tool_calls = _tool_calls_row(msg)
         if tool_calls is not None:

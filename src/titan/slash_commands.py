@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from .config import get_config_key, resolve_config_path, unset_config_key, update_config_key
@@ -21,9 +22,40 @@ def _slash_help(_args: list[str], **_kwargs: object) -> SlashResult:
     return SlashResult(
         handled=True,
         message=(
-            "commands: /help, /skills, /active, /use <slug>, /unuse <slug>, "
-            "/todo, /memory [query], /config [get|set|unset] [key] [value], /trace, "
-            "/undo [checkpoint_id], /compact [instructions]"
+            "Commands:\n"
+            "/help          Show this help\n"
+            "/skills        List skills\n"
+            "/active        Show active skills\n"
+            "/use <slug>    Enable a skill\n"
+            "/unuse <slug>  Disable a skill\n"
+            "/todo          Show todo list\n"
+            "/memory [q]    Search memory notes\n"
+            "/config        Show all config keys and values\n"
+            "/compact [instructions]  Compact conversation history\n"
+            "/trace         Toggle trace verbosity (compact/normal/full)\n"
+            "/cd [path]     Change working directory\n"
+            "/pwd           Show current directory\n"
+            "/undo [id]     Restore a git checkpoint\n"
+            "/checkpoints   List available checkpoints\n"
+            "\nKeyboard shortcuts:\n"
+            "Ctrl+T  Copy trace to clipboard\n"
+            "Ctrl+D  Toggle trace/diff tabs (expand/collapse)\n"
+            "Ctrl+Y  Copy chat to clipboard\n"
+            "Ctrl+F  Focus input composer\n"
+            "Ctrl+R  Toggle trace verbosity\n"
+            "Ctrl+P  Cycle providers\n"
+            "Ctrl+L  Cycle models\n"
+            "Ctrl+N  Cycle theme (ocean/sunset/ember/violet)\n"
+            "Ctrl+G  Stop current run\n"
+            "Ctrl+C  Cancel run (first press) / Quit (second press)\n"
+            "Ctrl+Q  Quit Titan\n"
+            "Ctrl+End Follow latest (scroll to bottom)\n"
+            "Enter   Send prompt\n"
+            "Alt+Enter  Newline in composer\n"
+            "Up/Down  Previous/next prompt history\n"
+            "Escape  Dismiss menus / Stop run / Back\n"
+            "\nTrace levels: compact (tools + results only), normal (adds reasoning), "
+            "full (adds provider requests, state transitions, recoveries)."
         ),
     )
 
@@ -140,9 +172,66 @@ def _slash_trace(_args: list[str], **_kwargs: object) -> SlashResult:
     return SlashResult(handled=True, message="trace-toggle")
 
 
+def _slash_pwd(_args: list[str], **kwargs: object) -> SlashResult:
+    from .tools import ToolRegistry
+
+    harness = kwargs.get("harness")
+    registry = kwargs.get("registry")
+    if harness is not None:
+        ws = getattr(harness, "workspace", None)
+        cwd = ws.cwd if ws is not None else harness.tools.cwd
+        suffix = " (git worktree)" if ws is not None and ws.is_worktree else ""
+        return SlashResult(handled=True, message=f"cwd={cwd}{suffix}")
+    cwd = registry.cwd if isinstance(registry, ToolRegistry) else Path.cwd()
+    return SlashResult(handled=True, message=f"cwd={cwd}")
+
+
+def _slash_cd(args: list[str], **kwargs: object) -> SlashResult:
+    from .tools import ToolRegistry, default_registry
+
+    harness = kwargs.get("harness")
+    registry = kwargs.get("registry")
+    if not args:
+        return _slash_pwd([], **kwargs)
+    target = " ".join(args)
+    try:
+        if harness is not None:
+            ws = harness.set_workspace(target)
+            suffix = " (git worktree)" if ws.is_worktree else ""
+            return SlashResult(handled=True, message=f"cwd changed to {ws.cwd}{suffix}")
+        if not isinstance(registry, ToolRegistry):
+            registry = default_registry()
+        changed = registry.set_cwd(target)
+    except Exception as exc:
+        return SlashResult(handled=True, message=str(exc), is_error=True)
+    return SlashResult(handled=True, message=f"cwd changed to {changed}")
+
+
 def _slash_compact(args: list[str], **_kwargs: object) -> SlashResult:
-    instructions = " ".join(args).strip()
-    return SlashResult(handled=True, message=f"compact:{instructions}")
+    joined = " ".join(args).strip()
+    if joined.lower() == "--why":
+        return SlashResult(
+            handled=True,
+            message=(
+                "Context compaction (token budget management)\n\n"
+                "Why Titan compacts: when the conversation grows long enough that "
+                "the token budget (context window) is at risk, Titan summarizes "
+                "the earlier parts of the conversation, discards old messages, "
+                "and inserts a summary so the session can continue without hitting "
+                "the context window limit.\n\n"
+                "When it triggers:\n"
+                "- At the reserved finalization turn (when iterations are nearly exhausted)\n"
+                "- When configured compaction is enabled and the context approaches the window limit\n"
+                "- During emergency compaction (context overflow from a provider error)\n\n"
+                "What it does:\n"
+                "Titan asks the provider to summarize the conversation, keeps the N most recent "
+                "tokens, discards the rest, and rewrites the context. This reduces token usage "
+                "while preserving the conversation's state and progress.\n\n"
+                "You can run '/compact' manually to force compaction, or provide custom "
+                "instructions like '/compact focus on keeping code changes'."
+            ),
+        )
+    return SlashResult(handled=True, message=f"compact:{joined}")
 
 
 def _slash_undo(args: list[str], *, run_pending: bool = False, **_kwargs: object) -> SlashResult:
@@ -178,6 +267,8 @@ _SLASH_HANDLERS: dict[str, Callable[..., SlashResult]] = {
     "undo": _slash_undo,
     "checkpoints": _slash_checkpoints,
     "compact": _slash_compact,
+    "cd": _slash_cd,
+    "pwd": _slash_pwd,
 }
 
 
@@ -190,7 +281,7 @@ def _parse_slash(text: str) -> tuple[str, list[str]] | None:
     return cmd, parts[1:]
 
 
-def execute_slash_command(text: str, *, run_pending: bool = False) -> SlashResult:
+def execute_slash_command(text: str, *, run_pending: bool = False, registry=None, harness=None) -> SlashResult:
     parsed = _parse_slash(text)
     if parsed is None:
         return SlashResult(handled=False, message="")
@@ -198,4 +289,4 @@ def execute_slash_command(text: str, *, run_pending: bool = False) -> SlashResul
     handler = _SLASH_HANDLERS.get(cmd)
     if handler is None:
         return SlashResult(handled=True, message=f"unknown command: /{cmd}", is_error=True)
-    return handler(args, run_pending=run_pending)
+    return handler(args, run_pending=run_pending, registry=registry, harness=harness)

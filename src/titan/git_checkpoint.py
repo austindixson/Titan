@@ -79,6 +79,11 @@ def _git_ok(proc: subprocess.CompletedProcess[str], action: str) -> str:
     return proc.stdout
 
 
+def is_git_worktree(cwd: Path, recorder: list[list[str]] | None = None) -> bool:
+    proc = _run_git(cwd, ["rev-parse", "--is-inside-work-tree"], recorder=recorder)
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
 def current_head(cwd: Path, recorder: list[list[str]] | None = None) -> str:
     proc = _run_git(cwd, ["rev-parse", "HEAD"], recorder=recorder)
     sha = _git_ok(proc, "read HEAD").strip()
@@ -126,8 +131,13 @@ def git_checkpoint(cwd: Path | None = None, *, force: bool = False) -> str | Non
     if not force and os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     root = Path(cwd) if cwd is not None else Path.cwd()
+    if not is_git_worktree(root):
+        return None
     stamp = _now_stamp()
-    payload = _checkpoint_payload(root, stamp)
+    try:
+        payload = _checkpoint_payload(root, stamp)
+    except GitCheckpointError:
+        return None
     dest_dir = checkpoints_dir(root)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{stamp}.json"

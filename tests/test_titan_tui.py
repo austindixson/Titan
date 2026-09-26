@@ -67,7 +67,7 @@ def test_tui_provider_options_include_homebase(monkeypatch):
     monkeypatch.setattr("titan.titan_tui.load_harness_config", lambda: HarnessConfig(provider="grok", model="grok-4.6"))
     monkeypatch.setattr("titan.titan_tui.build_provider_from_config", lambda cfg: MockProvider(script=[]))
     app = TitanTui()
-    assert app.provider_options == ["grok", "openai-codex", "homebase", "litert"]
+    assert app.provider_options == ["grok", "openai-codex", "mlx-moe", "homebase", "litert"]
 
 
 def test_tui_provider_options_prefer_grok_and_codex(monkeypatch):
@@ -1178,12 +1178,12 @@ def test_provider_switch_keeps_oauth_endpoint_model_and_saved_config_together(mo
             app._apply_provider_selection("grok")
             app.harness.config.api_base = "https://api.x.ai/v1"
             app._apply_provider_selection("openai-codex")
-            assert app.harness.config.model == "gpt-6-astra"
+            assert app.harness.config.model == "gpt-5.6-luna"
             assert app.harness.provider.api_base == "https://chatgpt.com/backend-api/codex"
             assert app.harness.provider.api_key == "test-oauth-token"
             assert app.pending_api_key_provider is None
             assert get_config_key(resolve_config_path(), "provider") == "openai-codex"
-            assert get_config_key(resolve_config_path(), "model") == "gpt-6-astra"
+            assert get_config_key(resolve_config_path(), "model") == "gpt-5.6-luna"
             app._apply_provider_selection("grok")
             app._apply_model_selection("gpt-6-astra")  # stale model picker event
             assert app.harness.config.model == "grok-4.6"

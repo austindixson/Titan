@@ -44,7 +44,7 @@ class HarnessConfig:
     max_tool_calls_per_iteration: int = 8
     max_tool_calls_total: int = RESILIENT_DEFAULT_MAX_TOOL_CALLS_TOTAL
     max_consecutive_empty_turns: int = 3
-    chat_recaps_enabled: bool = False
+    chat_recaps_enabled: bool = True
     learning_enabled: bool = False
     permission_mode: str = "allow"
     retry: RetryConfig = field(default_factory=RetryConfig)
@@ -202,7 +202,7 @@ def load_harness_config(
 
     # Local engines cannot overlap generations. A timed-out retry while the
     # previous decode is still running is the fastest way to destroy TTFT.
-    if cfg.provider == "litert" and not isinstance(_deep_get(data, "retry", None), dict):
+    if cfg.provider in {"litert", "mlx-moe"} and not isinstance(_deep_get(data, "retry", None), dict):
         cfg.retry.max_retries = 0
 
     return cfg

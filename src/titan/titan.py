@@ -7,12 +7,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import HarnessConfig
-from .git_checkpoint import git_checkpoint
+from .git_checkpoint import GitCheckpointError, git_checkpoint
 from .image_paths import candidate_image_paths_from_text, local_image_references_from_text
 from .loop import AgentEvent, AgentLoop
 from .provider import Provider
 from .session import SessionStore
 from .tools import ToolRegistry
+from .workspace import Workspace, inspect_workspace
 from .types import Message, Role, RunOutcome, RunStopReason, ToolResult
 
 
@@ -229,6 +230,17 @@ class IntentRouter:
                 "simple conversational input",
                 "Reply directly and concisely. Do not make a plan and do not call tools unless the user asks for current facts or system state.",
             )
+        # Phrases starting with "help" should be treated as direct replies,
+        # not tool-using plans.  "help me with debugging X" should NOT match
+        # PLAN_KEYWORDS because the user is asking for assistance, not
+        # triggering a tool-using workflow.
+        if normalized.startswith("help "):
+            return RouteDecision(
+                OrchestratorState.ACT,
+                "help request; reply directly",
+                "Reply helpfully without tool calls. If the user wants specific work done, "
+                "ask them to be explicit about what they want you to do.",
+            )
         if any(k in normalized for k in self.PLAN_KEYWORDS) or word_count >= 12:
             return RouteDecision(
                 OrchestratorState.PLAN,
@@ -290,7 +302,11 @@ class _FacadeRun:
 
 
 def _emit_run_git_checkpoint(cwd: Path, emit: Callable[..., None]) -> None:
-    stamp = git_checkpoint(cwd)
+    try:
+        stamp = git_checkpoint(cwd)
+    except GitCheckpointError as exc:
+        emit("git_checkpoint_skipped", error=str(exc))
+        return
     if stamp:
         emit("git_checkpoint", id=stamp)
 
@@ -302,7 +318,8 @@ class TitanHarness:
         self.provider = provider
         self.tools = tools
         self.config = config
-        self.session_store = session_store or SessionStore(".titan/session.jsonl")
+        self.session_store = session_store or SessionStore(str(self.tools.cwd / ".titan" / "session.jsonl"))
+        self.workspace = inspect_workspace(self.tools.cwd)
         self.event_bus = EventBus()
         self.supervisor = Supervisor()
         self.router = IntentRouter()
@@ -319,6 +336,18 @@ class TitanHarness:
 
     def interrupt(self) -> None:
         self.request_interrupt()
+
+    def set_workspace(self, path: str | Path) -> Workspace:
+        changed = self.tools.set_cwd(path)
+        previous_trace = self.session_store.trace_id
+        self.session_store = SessionStore(str(changed / ".titan" / "session.jsonl"))
+        self.session_store.trace_id = previous_trace
+        self.workspace = inspect_workspace(changed)
+        if self._active_loop is not None:
+            self._active_loop.session = self.session_store
+            if self._active_loop.compaction is not None:
+                self._active_loop.compaction.session = self.session_store
+        return self.workspace
 
     def _emit_harness(self, on_event: Optional[Callable[[AgentEvent], None]], event_type: str, **payload: Any) -> None:
         self.event_bus.emit(event_type, payload)

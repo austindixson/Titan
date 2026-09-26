@@ -34,7 +34,10 @@ def local_image_references_from_text(text: str) -> list[str]:
             cleaned = unquote(cleaned)
         if not cleaned:
             return
-        path = Path(cleaned).expanduser()
+        try:
+            path = Path(cleaned).expanduser()
+        except RuntimeError:
+            return
         if path.suffix.lower() not in IMAGE_EXTENSIONS:
             return
         key = str(path)
@@ -80,7 +83,10 @@ def candidate_image_paths_from_text(text: str) -> list[Path]:
             cleaned = unquote(cleaned)
         if not cleaned:
             return
-        path = Path(cleaned).expanduser()
+        try:
+            path = Path(cleaned).expanduser()
+        except RuntimeError:
+            return
         if path.suffix.lower() not in IMAGE_EXTENSIONS:
             return
         resolved = resolve_existing_read_path(str(path))

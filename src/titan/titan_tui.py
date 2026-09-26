@@ -309,7 +309,7 @@ class TitanTui(App[None]):
         super().__init__()
         self.theme = "textual-dark"
         self.cfg = load_harness_config()
-        self.provider_options = ordered_provider_options(["grok", "openai-codex", "homebase", "litert"])
+        self.provider_options = ordered_provider_options(["grok", "openai-codex", "mlx-moe", "homebase", "litert"])
         current = canonical_provider(str(self.cfg.provider).strip().lower())
         family = provider_family(current)
         if family == "grok":
@@ -910,6 +910,8 @@ class TitanTui(App[None]):
         self.activity = "Thinking"
         self.query_one("#assistant_line", Static).update("◐ Thinking")
 
+        # Clear any lingering interrupt flag from previous run
+        self.harness.interrupt_flag = False
         self.ui.pending = True
         self.ctrl_c_quit_armed = False
         self.ui.started_at = time.time()
@@ -1037,11 +1039,27 @@ class TitanTui(App[None]):
             icon, verb, target = self._tool_trace_label(name, args_obj)
             self.activity = self._compact(f"{verb.capitalize()} {target}", max(20, self.size.width - 18))
             self.tool_targets[str(ev.payload.get("id", ""))] = f"{verb} · {target}" if target else verb
+            # Enhanced trace output: show tool name, arguments summary, and execution status
+            trace_msg = f"┊ {icon} {verb:<9} {target}  [{self.ui.turn_tool_calls}/{self.ui.tool_calls}]"
+            # Add argument details for better visibility
+            if args_obj and self._chat_trace_mode() in ("normal", "full"):
+                arg_summary = ", ".join(f"{k}={self._compact(str(v), 80)}" for k, v in list(args_obj.items())[:3])
+                if arg_summary:
+                    trace_msg += f"\n  ↳ args: {{{arg_summary}}}" 
             self._trace_emit(
                 trace,
-                f"┊ {icon} {verb:<9} {target}  [{self.ui.turn_tool_calls}/{self.ui.tool_calls}]",
+                trace_msg,
                 ev.payload,
             )
+            # Log execution start for longer-running tools
+            if name in ("shell", "run_terminal_command", "background") and self._chat_trace_mode() == "full":
+                cmd = args_obj.get("command", args_obj.get("task", ""))
+                if cmd:
+                    self._trace_emit(
+                        trace,
+                        f"  ▶ Starting execution...  (timeout: {args_obj.get('timeout', 'default')}s)",
+                        ev.payload,
+                    )
         elif ev.type == "tool_call_rejected":
             name = str(ev.payload.get("name", ""))
             args = str(ev.payload.get("arguments", ""))
@@ -1064,7 +1082,12 @@ class TitanTui(App[None]):
             status_icon = "❌" if is_error else "✅"
             label = self.tool_targets.pop(str(ev.payload.get("id", "")), name or "tool")
             self._write_chat_plain(f"{'×' if is_error else '✓'} {label}" + (f" · {self._compact(content, 100)}" if is_error else ""))
-            self._trace_emit(trace, f"┊ {status_icon} {name or 'tool'} {('ERR' if is_error else 'OK')} {compact_content}", ev.payload)
+            # Enhanced trace output for tool results
+            result_msg = f"┊ {status_icon} {name or 'tool'} {('ERR' if is_error else 'OK')} {compact_content}"
+            # Show interrupt-related messages more prominently
+            if "stopped by user request" in content.lower() or "interrupt" in content.lower():
+                result_msg = f"┊ ⛔ {name or 'tool'} STOPPED BY USER" + f" · {self._compact(content, 100)}"
+            self._trace_emit(trace, result_msg, ev.payload)
             if name == "cd" and not is_error:
                 from .workspace import inspect_workspace
 
@@ -1283,7 +1306,7 @@ class TitanTui(App[None]):
         if provider == "mock":
             return True
         # Local no-auth OpenAI-compat endpoints (Home Base brain, LiteRT).
-        if canonical_provider(provider) in {"homebase", "litert"}:
+        if canonical_provider(provider) in {"homebase", "litert", "mlx-moe"}:
             return True
         if self.harness.config.api_keys.get(provider):
             return True
@@ -1295,11 +1318,30 @@ class TitanTui(App[None]):
     def _ensure_local_provider_key(self, provider: str) -> None:
         """Seed a placeholder key so Authorization headers exist for no-auth local servers."""
         key = canonical_provider(provider)
-        if key not in {"homebase", "litert"}:
+        if key not in {"homebase", "litert", "mlx-moe"}:
             return
         if (self.harness.config.api_keys.get(key) or "").strip():
             return
         self._save_provider_key(key, "local")
+
+    def _try_configure_oauth(self, provider: str) -> None:
+        """Try to configure OAuth credentials for Grok/Codex providers.
+        
+        Checks environment variables and auth files for OAuth tokens.
+        If found, configures the provider with OAuth credentials.
+        If not found, the caller should fall back to API key prompt.
+        """
+        key = canonical_provider(provider)
+        try:
+            creds = resolve_provider_credentials(provider, base_url=self.harness.config.api_base or None)
+            if creds and creds.token and creds.token != "local":
+                self.harness.config.api_keys[key] = creds.token
+                self.cfg.api_keys[key] = creds.token
+                update_config_key(resolve_config_path(), f"api_keys.{key}", creds.token)
+                self._write_trace(f"{provider} configured with OAuth (source: {creds.source})")
+        except Exception:
+            # No OAuth credentials available - caller will prompt for API key
+            pass
 
     def _prompt_for_provider_key(self, provider: str) -> None:
         self.pending_api_key_provider = provider
@@ -1427,8 +1469,14 @@ class TitanTui(App[None]):
         self._ensure_local_provider_key(next_provider)
         self._show_new_key_button_forever()
         self.harness.provider = build_provider_from_config(self.harness.config)
+        # For OAuth-supported providers (Grok, Codex), try OAuth credentials first before prompting for API key
         if not self._provider_has_key(next_provider):
-            self._prompt_for_provider_key(next_provider)
+            key = canonical_provider(next_provider)
+            family = provider_family(next_provider)
+            if family in ("grok", "codex"):
+                self._try_configure_oauth(next_provider)
+            if not self._provider_has_key(next_provider):
+                self._prompt_for_provider_key(next_provider)
         self._hide_provider_menu()
         self._rebuild_model_menu()
         self._apply_responsive_layout(self.size.width)

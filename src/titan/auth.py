@@ -80,6 +80,12 @@ _OPENAI_COMPAT_PROVIDER_SPECS: dict[str, dict[str, str]] = {
         "default_base_url": "http://ghost128s-macbook-pro:9081/v1",
         "description": "Local home base model via Tailscale (auto-detects ghost128s-macbook-pro.ts.net or localhost)",
     },
+    "mlx-moe": {
+        "api_key_env": "MLX_MOE_API_KEY",
+        "base_url_env": "MLX_MOE_BASE_URL",
+        "default_base_url": "http://127.0.0.1:11350/v1",
+        "description": "Local Qwen3.6 MoE via mlx-serve (direct; bypasses Home Base KV)",
+    },
 }
 
 
@@ -178,12 +184,14 @@ def resolve_openai_credentials(
 _GROK_FAMILY = {"grok", "xai", "xai-oauth"}
 _CODEX_FAMILY = {"openai-codex", "codex"}
 _TUI_HIDDEN_ALIASES = {"xai", "xai-oauth", "codex"}
-_PREFERRED_TUI_PROVIDERS = ("grok", "openai-codex", "homebase", "litert")
+_PREFERRED_TUI_PROVIDERS = ("grok", "openai-codex", "mlx-moe", "homebase", "litert")
 _PROVIDER_ALIASES = {
     "codex": "openai-codex",
     "astra": "openai-codex",
     "gpt-6-astra": "openai-codex",
     "xai-oauth": "grok",
+    "qwen-moe": "mlx-moe",
+    "qwen36": "mlx-moe",
 }
 
 PROVIDER_DEFAULT_MODELS = {
@@ -193,6 +201,7 @@ PROVIDER_DEFAULT_MODELS = {
     "openai": "gpt-5.4",
     "litert": "gemma4-12b",
     "homebase": "homebase-brain",
+    "mlx-moe": "Qwen3.6-35B-A3B-MLX-Serve-4bit",
     "zai": "glm-5.1",
 }
 
@@ -203,6 +212,7 @@ PROVIDER_MODEL_OPTIONS = {
     "openai": ["gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6", "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini"],
     "litert": ["gemma4-12b"],
     "homebase": ["homebase-brain"],
+    "mlx-moe": ["Qwen3.6-35B-A3B-MLX-Serve-4bit"],
     "zai": ["glm-5.1"],
 }
 
@@ -231,6 +241,8 @@ def provider_display_name(provider: str) -> str:
         return "Home Base"
     if key == "litert":
         return "LiteRT"
+    if key == "mlx-moe":
+        return "MLX MoE"
     return key
 
 

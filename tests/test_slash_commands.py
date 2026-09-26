@@ -8,7 +8,7 @@ def test_slash_help(monkeypatch, tmp_path: Path):
     monkeypatch.chdir(tmp_path)
     r = execute_slash_command("/help")
     assert r.handled is True
-    assert "commands:" in r.message
+    assert "commands:" in r.message.lower()
 
 
 def test_slash_use_unuse(monkeypatch, tmp_path: Path):

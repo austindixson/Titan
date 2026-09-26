@@ -49,7 +49,13 @@ PARITY_REPORT_PATH = Path(".titan/parity-report.json")
 def _build_harness(provider: str | None = None, model: str | None = None) -> TitanHarness:
     cfg = load_harness_config(provider_override=provider, model_override=model)
     provider_client = build_provider_from_config(cfg)
-    return TitanHarness(provider=provider_client, tools=default_registry(), config=cfg, session_store=SessionStore(".titan/session.jsonl"))
+    tools = default_registry()
+    return TitanHarness(
+        provider=provider_client,
+        tools=tools,
+        config=cfg,
+        session_store=SessionStore(str(tools.cwd / ".titan" / "session.jsonl")),
+    )
 
 
 def cmd_run(task: str, provider: str | None = None, model: str | None = None) -> int:
@@ -88,7 +94,7 @@ def cmd_setup(force: bool = False) -> int:
     return 0
 
 
-def cmd_config_show() -> int:
+def cmd_config_show(verbose: bool = False) -> int:
     c = Console()
     path = resolve_config_path()
     if not path.exists():
@@ -102,8 +108,57 @@ def cmd_config_show() -> int:
         return 0
     if isinstance(data, dict) and isinstance(data.get("api_keys"), dict):
         data["api_keys"] = {k: "********" for k in data["api_keys"]}
+
+    if verbose:
+        # Show config keys with descriptions.
+        key_descriptions: dict[str, str] = {
+            "provider": "LLM provider to use (openai, openai-codex, xai, groq, cerebras, deepseek, mistral, zai, moonshotai, litert, homebase, mlx-moe, openrouter)",
+            "model": "Model name (provider-specific; e.g. gpt-5.4, grok-4)",
+            "api_base": "Custom API base URL (empty = provider default)",
+            "api_keys": "Provider API keys, redacted in output",
+            "auth_mode": "Authentication mode (oauth or api_key)",
+            "oauth_token_env": "Environment variable name for OAuth token",
+            "api_key_env": "Environment variable name for API key",
+            "max_iterations": "Maximum loop iterations (default 75 for resilient mode)",
+            "max_wall_clock_ms": "Maximum wall-clock time in milliseconds (default 600000 = 10 minutes)",
+            "max_tool_calls_per_iteration": "Max tool calls allowed per iteration (default 8)",
+            "max_tool_calls_total": "Total tool call budget for the entire run (default 256)",
+            "max_consecutive_empty_turns": "Consecutive empty assistant turns before error (default 3)",
+            "chat_recaps_enabled": "Show periodic progress updates in chat (default false)",
+            "learning_enabled": "Auto-distill skills from successful trajectories (default false)",
+            "permission_mode": "Tool permission mode: allow (no checks) or deny (prompt for dangerous ops)",
+            "retry": "Retry configuration (nested: max_retries, base_delay_ms, max_delay_ms)",
+        }
+        c.print(f"Config file: {path}\n")
+        for key_path, desc in key_descriptions.items():
+            value = _deep_get(data, key_path, None) if isinstance(data, dict) else None
+            display_value = _redact_if_keys(value)
+            c.print(f"  {key_path} = {display_value!r}")
+            c.print(f"    # {desc}")
+            c.print()
+        return 0
+
     c.print(json.dumps(data, indent=2))
     return 0
+
+
+def _deep_get(obj, key, default=None):
+    """Get a nested dict value by dotted key path."""
+    cur = obj
+    for part in str(key).split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def _redact_if_keys(value):
+    """Redact API keys in displayed values."""
+    if isinstance(value, dict):
+        return {k: "********" if k == "api_keys" or k.startswith("api_keys.") else _redact_if_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_if_keys(v) for v in value]
+    return value
 
 
 def cmd_config_set(key: str, value: str) -> int:
@@ -472,6 +527,40 @@ def cmd_doctor() -> int:
     if not titan_bin:
         problems.append("titan not found in PATH")
 
+    # --- Provider and configuration checks ---
+    config_path = resolve_config_path()
+    c.print(f"config={config_path}")
+
+    if config_path.exists():
+        try:
+            config_data = json.loads(config_path.read_text())
+            provider = config_data.get("provider", "(not set)")
+            model = config_data.get("model", "(not set)")
+            api_keys = config_data.get("api_keys", {})
+
+            c.print(f"provider={provider}")
+            c.print(f"model={model}")
+
+            if provider and provider != "(not set)":
+                if provider not in api_keys:
+                    # Check if there's an env var for this provider
+                    from titan.auth import resolve_provider_credentials
+                    try:
+                        creds = resolve_provider_credentials(provider, api_key_env=getattr(cfg, 'oauth_token_env', None) if (cfg := load_harness_config()) else None, base_url=config_data.get("api_base") or None)
+                        if creds is None:
+                            problems.append(f"No API key configured for provider '{provider}'")
+                    except Exception:
+                        pass  # Some providers may not be available
+                else:
+                    c.print(f"api_keys.{provider}=******** (configured)")
+            else:
+                problems.append("No provider configured")
+
+        except Exception as exc:
+            problems.append(f"Could not parse config file: {exc}")
+    else:
+        problems.append(f"Config file not found: {config_path}")
+
     if problems:
         c.print("\nDoctor status: FAIL")
         for p in problems:
@@ -511,7 +600,7 @@ def _dispatch_config(args: argparse.Namespace) -> int:
         Console().print(str(resolve_config_path()))
         return 0
     handlers = {
-        "show": cmd_config_show,
+        "show": lambda: cmd_config_show(verbose=getattr(args, 'verbose', False)),
         "set": lambda: cmd_config_set(args.key, args.value),
         "get": lambda: cmd_config_get(args.key),
         "unset": lambda: cmd_config_unset(args.key),
@@ -613,7 +702,8 @@ def _add_parser_tree(sub: argparse._SubParsersAction) -> None:
     config_p = sub.add_parser("config")
     config_sub = config_p.add_subparsers(dest="config_cmd", required=True)
     config_sub.add_parser("path")
-    config_sub.add_parser("show")
+    show_p = config_sub.add_parser("show")
+    show_p.add_argument("--verbose", action="store_true")
     set_p = config_sub.add_parser("set")
     set_p.add_argument("key")
     set_p.add_argument("value")
@@ -678,6 +768,13 @@ def _add_parser_tree(sub: argparse._SubParsersAction) -> None:
 
 
 def main() -> None:
+    # Handle --version and -V before arg parsing.
+    if len(sys.argv) > 1 and sys.argv[1] in {"--version", "-V"}:
+        from importlib import metadata
+        version = metadata.version("titan")
+        print(f"titan {version}")
+        raise SystemExit(0)
+
     if len(sys.argv) == 1:
         from .titan_tui import run as run_tui
 
