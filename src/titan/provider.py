@@ -11,7 +11,9 @@ from urllib import error, parse, request
 
 from .types import AssistantResponse, Message, Role, ToolCall
 from typing import Any
-from .auth import resolve_provider_credentials, provider_default_base_url
+
+from .oauth import ensure_fresh_credentials
+from .auth import provider_default_base_url, resolve_provider_credentials
 from .config import RetryConfig, HarnessConfig
 from .image_paths import candidate_image_paths_from_text
 from .image_preprocess import preprocess_image_for_attachment
@@ -91,20 +93,23 @@ def build_provider_from_config(cfg: HarnessConfig) -> Provider:
     config_key = (cfg.api_keys.get(provider_name, "") or "").strip()
     if config_key:
         creds = None
-    elif provider_name == "openai-codex":
-        creds = resolve_provider_credentials(
-            provider_name,
-            api_key_env=cfg.oauth_token_env,
-            base_url=cfg.api_base or None,
-        )
-    elif provider_name == "openai":
-        creds = resolve_provider_credentials(
-            provider_name,
-            api_key_env=cfg.api_key_env,
-            base_url=cfg.api_base or None,
-        )
     else:
-        creds = resolve_provider_credentials(provider_name, base_url=cfg.api_base or None)
+        # Titan-minted OAuth tokens renew themselves here; tokens borrowed from
+        # another tool's auth file are used as-is and never refreshed.
+        creds = ensure_fresh_credentials(provider_name, base_url=cfg.api_base or None)
+        if creds is None:
+            # Each provider names its own credential env var, and the config can
+            # rename it; openai-codex reads an OAuth token, not OPENAI_API_KEY.
+            env_var = (
+                cfg.oauth_token_env
+                if provider_name == "openai-codex"
+                else cfg.api_key_env
+                if provider_name == "openai"
+                else None
+            )
+            creds = resolve_provider_credentials(
+                provider_name, api_key_env=env_var, base_url=cfg.api_base or None
+            )
 
     resolved_base = (
         (creds.base_url if creds and creds.base_url else "")

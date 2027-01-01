@@ -24,9 +24,14 @@ If you already cloned Titan, run:
 Then verify + launch:
 ```bash
 titan doctor
+titan whoami
 titan config show
 titan
 ```
+
+`titan whoami` reports the signed-in identity behind the configured provider: the
+token's `sub`, email, account id, plan, and whether Titan can renew it.
+`titan doctor` prints the same identity block as part of its checks.
 
 ## What users should expect in the interface
 
@@ -43,7 +48,23 @@ Provider UX:
 
 ## Provider setup (real examples)
 
-OpenAI Codex OAuth:
+Sign in with OAuth and let Titan keep the token fresh:
+```bash
+titan login --provider openai-codex     # prints a code to enter at chatgpt.com
+titan whoami                            # who am I, what plan, can it renew
+titan                                   # runs; Titan renews the token itself
+```
+
+Titan stores its own tokens in `~/.titan/auth.json` (created `0600`) and refreshes
+them before they expire. Tokens Titan finds in a file another tool owns — the
+Codex CLI's `~/.codex/auth.json`, Hermes, or pi — are used as-is and never
+refreshed, because a refresh rotates the refresh token out from under the tool
+that owns the sign-in. `titan whoami` prints which case you are in.
+
+The Grok OAuth flow needs a client id, since xAI publishes no public one:
+`export XAI_OAUTH_CLIENT_ID=...` then `titan login --provider grok`.
+
+Or export a token yourself:
 ```bash
 export OPENAI_OAUTH_TOKEN="..."
 titan config set provider openai-codex

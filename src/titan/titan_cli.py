@@ -20,6 +20,18 @@ from .config import (
 )
 from .titan import TitanHarness
 from .provider import build_provider_from_config
+from .auth import resolve_provider_credentials
+from .oauth import (
+    DeviceLoginError,
+    OAUTH_PROVIDER_SPECS,
+    device_code_login,
+    identity_from_token,
+    oauth_spec,
+    oauth_store_path,
+    owned_refresh_token,
+    subscription_checks_for,
+    worst_level,
+)
 from .session import SessionStore
 from .tools import default_registry
 from .types import Message, Role
@@ -561,6 +573,8 @@ def cmd_doctor() -> int:
     else:
         problems.append(f"Config file not found: {config_path}")
 
+    _doctor_identity(c, problems)
+
     if problems:
         c.print("\nDoctor status: FAIL")
         for p in problems:
@@ -574,6 +588,124 @@ def cmd_doctor() -> int:
 
     c.print("\nDoctor status: OK")
     return 0
+
+
+def _doctor_identity(c: Console, problems: list[str]) -> None:
+    """Print who the configured provider is signed in as, and the sub behind it."""
+    cfg = load_harness_config()
+    provider = (cfg.provider or "").strip()
+    if not provider or provider == "mock":
+        return
+    resolved = build_provider_from_config(cfg)
+    token = resolved.api_key
+    if not token:
+        return
+    source = _credential_source(cfg, provider, token)
+    c.print(f"credential={_short_path(source)}")
+    _print_identity(c, provider, token)
+    _print_renewal(c, provider, source)
+
+
+def _credential_source(cfg, provider: str, token: str) -> str:
+    """Where the token the provider is actually using came from."""
+    stored = (cfg.api_keys.get(provider) or "").strip()
+    if stored == token:
+        return f"config:api_keys.{provider}"
+    creds = resolve_provider_credentials(provider, base_url=cfg.api_base or None)
+    return creds.source if creds and creds.token == token else "unknown"
+
+
+def _print_identity(c: Console, provider: str, token: str) -> None:
+    identity = identity_from_token(token)
+    if identity is None:
+        c.print(f"identity={provider} uses an API key (no OAuth identity)")
+        return
+    c.print(f"identity={identity.identity_label or '(no identity claims)'}")
+    c.print(f"  sub={identity.subject or '(none)'}")
+    if identity.account_id:
+        c.print(f"  account={identity.account_id}")
+    checks = subscription_checks_for(identity)
+    level = worst_level(checks)
+    symbol = {"ok": "OK", "warn": "WARN", "error": "FAIL", "unknown": "?"}[level]
+    c.print(f"  subscription[{symbol}]: " + "; ".join(ch.message for ch in checks))
+
+
+def cmd_whoami() -> int:
+    c = Console()
+    cfg = load_harness_config()
+    provider = (cfg.provider or "").strip()
+    if not provider:
+        c.print("No provider configured. Run: titan setup")
+        return 1
+    # Resolve exactly as an inference request would, so whoami reports the token
+    # and endpoint a run really uses rather than a second-rate guess.
+    resolved = build_provider_from_config(cfg)
+    if not resolved.api_key:
+        c.print(f"provider={provider}: no credentials resolved")
+        c.print(f"Run: titan login --provider {provider}")
+        return 1
+    c.print(f"provider={provider}")
+    c.print(f"model={cfg.model}")
+    c.print(f"api_base={resolved.api_base}")
+    source = _credential_source(cfg, provider, resolved.api_key)
+    c.print(f"source={_short_path(source)}")
+    _print_identity(c, provider, resolved.api_key)
+    _print_renewal(c, provider, source)
+    return 0
+
+
+def _print_renewal(c: Console, provider: str, source: str) -> None:
+    """Say whether Titan can renew this provider's token by itself."""
+    if source.startswith("env:"):
+        # A token supplied through the environment is the caller's to renew;
+        # writing it to disk and refreshing it would surprise the exporter.
+        c.print(f"renewal: not managed by Titan (token came from {source.split(':', 1)[1]})")
+    elif owned_refresh_token(provider):
+        c.print("renewal: Titan owns this token and refreshes it automatically")
+    elif oauth_spec(provider):
+        c.print("renewal: no Titan-owned token; run 'titan login' to enable automatic renewal")
+    else:
+        c.print("renewal: not applicable (this provider uses an API key)")
+
+
+def cmd_login(provider: str | None = None) -> int:
+    """Sign in with OAuth for the Codex or Grok providers."""
+    c = Console()
+    name = (provider or load_harness_config().provider or "").strip()
+    if not name:
+        c.print("Specify a provider: titan login --provider grok")
+        return 1
+    if oauth_spec(name) is None:
+        c.print(f"'{name}' has no OAuth flow; set an API key with `titan config set`.")
+        c.print(f"OAuth providers: {', '.join(sorted(OAUTH_PROVIDER_SPECS))}")
+        return 1
+
+    def prompt(device) -> None:
+        url = device.verification_uri_complete or device.verification_uri
+        c.print(f"\nOpen {url}")
+        c.print(f"and enter code: [bold]{device.user_code}[/bold]")
+        c.print("Waiting for approval...")
+
+    waits: list[int] = []
+    try:
+        creds = device_code_login(name, on_prompt=prompt, on_wait=waits.append)
+    except DeviceLoginError as exc:
+        c.print(f"Login failed: {exc}")
+        return 1
+
+    identity = identity_from_token(creds.token)
+    c.print("\nSigned in.")
+    if identity:
+        c.print(f"  identity={identity.identity_label}")
+        c.print(f"  plan={identity.plan_label}")
+    c.print(f"  stored in {_short_path(oauth_store_path())}")
+    c.print("  Titan renews this token automatically from now on.")
+    return 0
+
+
+def _short_path(text: str) -> str:
+    home = str(Path.home())
+    return str(text).replace(home, "~", 1) if home and home in str(text) else str(text)
 
 
 def cmd_undo(checkpoint_id: str | None = None) -> int:
@@ -662,6 +794,8 @@ def _dispatch_simple(args: argparse.Namespace) -> int:
         "checkpoints": cmd_checkpoints,
         "capability": cmd_capability,
         "doctor": cmd_doctor,
+        "whoami": cmd_whoami,
+        "login": lambda: cmd_login(args.provider),
     }
     handler = handlers.get(args.cmd)
     return handler() if handler else 1
@@ -765,6 +899,9 @@ def _add_parser_tree(sub: argparse._SubParsersAction) -> None:
     sub.add_parser("checkpoints")
     sub.add_parser("capability")
     sub.add_parser("doctor")
+    sub.add_parser("whoami")
+    login_p = sub.add_parser("login")
+    login_p.add_argument("--provider", default=None)
 
 
 def main() -> None:

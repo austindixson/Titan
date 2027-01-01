@@ -1167,8 +1167,12 @@ def test_provider_switch_keeps_oauth_endpoint_model_and_saved_config_together(mo
 
     _patch_tui_deps(monkeypatch)
     monkeypatch.setattr(titan_tui_module, "build_provider_from_config", build_provider_from_config)
+    # build_provider_from_config was imported into titan.provider at module load,
+    # so the credential lookup it performs has to be patched on titan.provider.
     monkeypatch.setattr("titan.provider.resolve_provider_credentials", lambda provider, **kwargs:
                         OpenAICredentials("test-oauth-token", provider_default_base_url(provider), "test"))
+    monkeypatch.setattr("titan.provider.ensure_fresh_credentials", lambda provider, base_url=None:
+                        None)
     monkeypatch.setattr(TitanTui, "_provider_has_key", lambda self, provider: True)
 
     async def _run():
@@ -1177,6 +1181,9 @@ def test_provider_switch_keeps_oauth_endpoint_model_and_saved_config_together(mo
             assert resolve_config_path() == tmp_path / "config.json"
             app._apply_provider_selection("grok")
             app.harness.config.api_base = "https://api.x.ai/v1"
+            # Clear any provider default that seeded a stored key, so the stub
+            # is the only thing that can supply openai-codex's token.
+            app.harness.config.api_keys = {}
             app._apply_provider_selection("openai-codex")
             assert app.harness.config.model == "gpt-5.6-luna"
             assert app.harness.provider.api_base == "https://chatgpt.com/backend-api/codex"

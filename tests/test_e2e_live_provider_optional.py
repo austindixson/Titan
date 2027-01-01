@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from titan.config import load_harness_config
-from titan.provider import resolve_provider_credentials
+from titan.auth import resolve_provider_credentials
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

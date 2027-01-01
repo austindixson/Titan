@@ -155,6 +155,10 @@ def resolve_provider_credentials(provider: str, api_key_env: str | None = None, 
         resolved_base = (base_url or os.getenv(env_base_name, "").strip() or spec["default_base_url"]).strip()
         return OpenAICredentials(token=token, base_url=resolved_base, source=f"env:{env_key_name}")
 
+    store_creds = _titan_store_credentials(key, spec, base_url)
+    if store_creds:
+        return store_creds
+
     pi_auth_path = Path(os.getenv("PI_AUTH_PATH", str(Path.home() / ".pi" / "agent" / "auth.json")))
     pi_creds = _read_pi_auth(pi_auth_path, key, env_base_name)
     if pi_creds:
@@ -168,7 +172,84 @@ def resolve_provider_credentials(provider: str, api_key_env: str | None = None, 
             hermes_creds.base_url = (base_url or hermes_creds.base_url or spec["default_base_url"]).strip()
             return hermes_creds
 
+    if key in ("openai", "openai-codex"):
+        codex_cli = _codex_cli_credentials(spec, base_url)
+        if codex_cli:
+            return codex_cli
+
     return None
+
+
+def _titan_store_credentials(
+    key: str, spec: dict[str, str], base_url: str | None
+) -> Optional[OpenAICredentials]:
+    """Prefer Titan's own token store over another tool's sign-in file.
+
+    Titan's store is the only source Titan is allowed to refresh, so when it has
+    an entry for this provider it wins outright. ``TITAN_DISABLE_OAUTH_STORE``
+    ignores it, which is what tests use to exercise the borrowed-token paths.
+    """
+    if os.environ.get("TITAN_DISABLE_OAUTH_STORE"):
+        return None
+    try:
+        from .oauth import oauth_entry_for
+    except ImportError:
+        return None
+    entry = oauth_entry_for(key)
+    if not entry:
+        return None
+    token = str(entry.get("access_token", "")).strip()
+    if not token:
+        return None
+    return OpenAICredentials(
+        token=token,
+        base_url=(base_url or spec["default_base_url"]).strip(),
+        source=f"titan:auth.json#{key}",
+    )
+
+
+def _owned_oauth_refresh_token(provider: str) -> Optional[tuple[str, str]]:
+    """Refresh material for a token Titan minted itself, else None.
+
+    Tokens read from another tool's auth file are deliberately excluded: their
+    refresh_token rotates on use and would strand that tool's sign-in.
+    """
+    if os.environ.get("TITAN_DISABLE_OAUTH_STORE"):
+        return None
+    try:
+        from .oauth import owned_refresh_token
+    except ImportError:
+        return None
+    return owned_refresh_token(provider)
+
+
+def _codex_cli_credentials(
+    spec: dict[str, str], base_url: str | None
+) -> OpenAICredentials | None:
+    """Read a sign-in left behind by the Codex CLI, without ever refreshing it."""
+    if os.environ.get("TITAN_DISABLE_CODEX_CLI_AUTH"):
+        return None
+    path = Path(os.getenv("CODEX_HOME", str(Path.home() / ".codex"))).expanduser() / "auth.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tokens = data.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    token = str(tokens.get("access_token", "")).strip()
+    if not token:
+        return None
+    resolved_base = (
+        base_url
+        or os.getenv(spec["base_url_env"], "").strip()
+        or spec["default_base_url"]
+    ).strip()
+    return OpenAICredentials(token=token, base_url=resolved_base, source=f"codex-cli:{path}")
 
 
 def resolve_openai_credentials(
